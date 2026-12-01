@@ -95,3 +95,8 @@ Hasil backtest v3: **MENUNGGU — diisi sesi utama** (net PnL, jumlah round trip
 
 - Status: build selesai ditulis; bundle/check/submit oleh sesi utama.
 - Submission id / claim code: (diisi sesi utama setelah submit + verifikasi server).
+
+## Hasil backtest v3 + UJI final (sesi utama, 2026-12-01)
+- grade-local v3 (driver process, src-calib, commit 145c10d): net PnL −1,305 SOL (interval 90% −1,99..−0,66), 114 fills, 39 coin, 57 round trip, win rate 21,1%, max DD 13,89%, fee curve 0,304 SOL + tx 0,012 (fee 2× → −1,60). Guardrails met. Deterministik (dua eksekusi identik pada v1/v2; v3 satu grade penuh).
+- Tren iterasi: v1 −3,459 → v2 −3,518 (fee 1,493) → v3 −1,305 (fee 0,304, DD 35,9% → 13,9%). Diagnosis fee-drag terbukti dan terobati; sisa kerugian = edge entry masih negatif di dataset kalibrasi ini.
+- UJI: garis zona bayar live (top 5) ≈ +0,99 SOL di papan dev — angka kalibrasi kita masih di bawahnya. Keputusan submit: jendela final adalah data segar 6 jam (skor dev tidak terbawa; terbukti dua arah di sprint-sprint sebelumnya), v3 adalah versi terbaik dari tiga iterasi terdokumentasi, dan aturan sapu bersih james memerintahkan enter. Submit v3 sebagai entry final kita.
