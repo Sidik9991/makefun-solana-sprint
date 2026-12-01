@@ -35,7 +35,7 @@ const BPS_DENOM = 10_000n;
 export const PARAMS = {
   /** Entry band for a core climb, in real SOL reserve. */
   entryMinReserve: 25n * SOL,
-  entryMaxReserve: 65n * SOL,
+  entryMaxReserve: 55n * SOL,
   /** Reserve level at which a held climb is sold into strength. */
   exitReserve: 72n * SOL,
   /** Reserve level under which a held climb counts as broken. */
@@ -45,9 +45,14 @@ export const PARAMS = {
   // fact) and the exits were too slow (TP +30% almost never hit, SL -20%
   // and the 1800-slot stall ate the rest). v2 tightens the entry to climbs
   // that are still rising, takes profit much earlier, and sizes down.
+  // v3 (2026-12-01): v2 backtest net -3.52 SOL, win rate up to 25.1% but
+  // round trips up to 199 and curve fees alone 1.49 SOL (42% of the loss):
+  // the exits were right, the volume was the disease. v3 cuts volume hard
+  // (a stronger climb bar, at most 2 entries per mint, pyramid off, breadth
+  // on a far stricter bar at less than half size) and sizes down again.
   /** Climb test: look-back window and the rise it must show. */
   growthWindowSlots: 600,
-  growthMinBps: 1500,
+  growthMinBps: 2500,
   /** Freshness test: the rise must still be alive in the last short window,
       so the bot does not buy a peak that has already rolled over. */
   growthShortWindowSlots: 120,
@@ -55,7 +60,7 @@ export const PARAMS = {
   /** Slower veto window: a fall over this window blocks an entry. */
   growthLongWindowSlots: 2400,
   /** Trades inside the climb window: the rise must be traded, not one print. */
-  minTradesInWindow: 40,
+  minTradesInWindow: 60,
   /** A mint is alive when its last trade is at most this many slots back. */
   aliveWithinSlots: 120,
   /** Start watching a curve once its real reserve reaches this. */
@@ -67,7 +72,12 @@ export const PARAMS = {
   /** Share of the harness per-batch size cap one tranche may use. */
   trancheFractionBps: 9000,
   /** Total cost one core position may accumulate. */
-  maxPositionLamports: 400_000_000n,
+  maxPositionLamports: 300_000_000n,
+  /** v3: pyramid off — v2's second buys added fees without a proven edge. */
+  pyramidEnabled: false,
+  /** v3: at most this many entries per mint per run; repeat churn on one
+      coin was a main fee source in v2 (199 round trips over 40 coins). */
+  maxEntriesPerMint: 2,
   /** Smallest core buy worth its fees. */
   minCoreBuyLamports: 50_000_000n,
   /** The guardrail's round-trip minimum buy (0.01 SOL). */
@@ -87,8 +97,13 @@ export const PARAMS = {
   /** Breadth tickets: bank the guardrail's distinct-coin round trips. */
   breadthTargetTrips: 20,
   breadthMinReserve: 15n * SOL,
-  breadthSizeLamports: 50_000_000n,
+  breadthSizeLamports: 20_000_000n,
   breadthTakeProfitBps: 1200,
+  /** v3: breadth no longer shares the core bar — at v2's shared bar the
+      0.05 SOL tickets were a fee factory. Only an exceptional low-band
+      climb (far above the core bar) earns a breadth ticket now. */
+  breadthGrowthMinBps: 3000,
+  breadthMinTradesInWindow: 80,
   /** Drawdown brake on marked equity: stop opening, then resume. */
   drawdownBrakeBps: 3500,
   drawdownResumeBps: 2500,
@@ -142,6 +157,8 @@ export function createClimberBot(): Bot {
   const kindByMint = new Map<Pubkey, 'core' | 'breadth'>();
   const cumBuyQuote = new Map<Pubkey, bigint>();
   const roundTrips = new Set<Pubkey>();
+  /** v3: entries taken per mint this run, capped by PARAMS.maxEntriesPerMint. */
+  const entriesByMint = new Map<Pubkey, number>();
   let peakEquity = 0n;
   let braking = false;
 
@@ -298,7 +315,7 @@ export function createClimberBot(): Bot {
         for (const [mint, holding] of state.positions) {
           if (orders.length >= caps.max_orders_per_batch) break;
           const m = meta.get(mint);
-          if (m === undefined || m.breadth || m.added) continue;
+          if (!PARAMS.pyramidEnabled || m === undefined || m.breadth || m.added) continue;
           if (soldThisBatch.has(mint)) continue;
           if (hasPending(state, mint, 'buy') || hasPending(state, mint, 'sell')) continue;
           const curve = state.curves.get(mint);
@@ -331,6 +348,7 @@ export function createClimberBot(): Bot {
         const candidates: Candidate[] = [];
         for (const mint of samples.keys()) {
           if (state.positions.has(mint) || hasPending(state, mint, 'buy') || hasPending(state, mint, 'sell')) continue;
+          if ((entriesByMint.get(mint) ?? 0) >= PARAMS.maxEntriesPerMint) continue;
           const curve = state.curves.get(mint);
           if (curve === undefined || curve.complete) continue;
           if (batch.slot - curve.reserves_slot > PARAMS.aliveWithinSlots) continue;
@@ -338,8 +356,12 @@ export function createClimberBot(): Bot {
           const core = rq >= PARAMS.entryMinReserve && rq <= PARAMS.entryMaxReserve;
           const breadth = breadthMode && rq >= PARAMS.breadthMinReserve && rq < PARAMS.entryMinReserve;
           if (!core && !breadth) continue;
+          // v3: breadth tickets face a far higher bar than core entries —
+          // at v2's shared bar they manufactured fees, not guardrail trips.
+          const needBps = core ? PARAMS.growthMinBps : PARAMS.breadthGrowthMinBps;
+          const needTrades = core ? PARAMS.minTradesInWindow : PARAMS.breadthMinTradesInWindow;
           const short = climb(state, mint, PARAMS.growthWindowSlots);
-          if (short === null || short.bps < BigInt(PARAMS.growthMinBps) || short.trades < PARAMS.minTradesInWindow) continue;
+          if (short === null || short.bps < BigInt(needBps) || short.trades < needTrades) continue;
           // v2: the climb must still be rising in the last short window —
           // a 600-slot rise that has already rolled over is a peak, not an entry.
           const fresh = climb(state, mint, PARAMS.growthShortWindowSlots);
@@ -371,6 +393,7 @@ export function createClimberBot(): Bot {
           if (free - PARAMS.cashBufferLamports < amount + tx) continue;
           orders.push({ side: 'buy', mint: cand.mint, quote_lamports: amount, max_slippage_bps: PARAMS.buySlippageBps });
           kindByMint.set(cand.mint, cand.breadth ? 'breadth' : 'core');
+          entriesByMint.set(cand.mint, (entriesByMint.get(cand.mint) ?? 0) + 1);
           free -= amount + tx;
           committed += 1;
         }
