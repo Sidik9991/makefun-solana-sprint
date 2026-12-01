@@ -40,13 +40,22 @@ export const PARAMS = {
   exitReserve: 72n * SOL,
   /** Reserve level under which a held climb counts as broken. */
   reserveBreak: 18n * SOL,
+  // v2 (2026-12-01): v1 backtest net -3.46 SOL, win rate 11.3% — the entry
+  // bought the top of a finished move (+8%/600 slots measured after the
+  // fact) and the exits were too slow (TP +30% almost never hit, SL -20%
+  // and the 1800-slot stall ate the rest). v2 tightens the entry to climbs
+  // that are still rising, takes profit much earlier, and sizes down.
   /** Climb test: look-back window and the rise it must show. */
   growthWindowSlots: 600,
-  growthMinBps: 800,
+  growthMinBps: 1500,
+  /** Freshness test: the rise must still be alive in the last short window,
+      so the bot does not buy a peak that has already rolled over. */
+  growthShortWindowSlots: 120,
+  growthShortMinBps: 300,
   /** Slower veto window: a fall over this window blocks an entry. */
   growthLongWindowSlots: 2400,
   /** Trades inside the climb window: the rise must be traded, not one print. */
-  minTradesInWindow: 25,
+  minTradesInWindow: 40,
   /** A mint is alive when its last trade is at most this many slots back. */
   aliveWithinSlots: 120,
   /** Start watching a curve once its real reserve reaches this. */
@@ -58,7 +67,7 @@ export const PARAMS = {
   /** Share of the harness per-batch size cap one tranche may use. */
   trancheFractionBps: 9000,
   /** Total cost one core position may accumulate. */
-  maxPositionLamports: 600_000_000n,
+  maxPositionLamports: 400_000_000n,
   /** Smallest core buy worth its fees. */
   minCoreBuyLamports: 50_000_000n,
   /** The guardrail's round-trip minimum buy (0.01 SOL). */
@@ -66,12 +75,12 @@ export const PARAMS = {
   /** Cash kept back so future sell fees never block an exit. */
   cashBufferLamports: 100_000_000n,
   /** Exits, on the position's marked value against its cost. */
-  takeProfitBps: 3000,
-  trailingArmBps: 2000,
-  trailingDropBps: 1800,
-  stopLossBps: 2000,
+  takeProfitBps: 1500,
+  trailingArmBps: 1200,
+  trailingDropBps: 800,
+  stopLossBps: 1200,
   /** No reserve progress for this many slots: the climb is over, sell. */
-  stallSlots: 1800,
+  stallSlots: 900,
   /** Slippage tolerance: rejections are free, bad fills are not. */
   buySlippageBps: 600,
   sellSlippageBps: 800,
@@ -298,6 +307,9 @@ export function createClimberBot(): Bot {
           if (batch.slot - curve.reserves_slot > PARAMS.aliveWithinSlots) continue;
           const short = climb(state, mint, PARAMS.growthWindowSlots);
           if (short === null || short.bps < BigInt(PARAMS.growthMinBps) || short.trades < PARAMS.minTradesInWindow) continue;
+          // v2: pyramid only while the climb is still rising right now.
+          const fresh = climb(state, mint, PARAMS.growthShortWindowSlots);
+          if (fresh === null || fresh.bps < BigInt(PARAMS.growthShortMinBps)) continue;
           const capNow = state.maxBuyLamports(mint);
           if (capNow <= 0n) continue;
           let amount = (capNow * BigInt(PARAMS.trancheFractionBps)) / BPS_DENOM;
@@ -328,6 +340,10 @@ export function createClimberBot(): Bot {
           if (!core && !breadth) continue;
           const short = climb(state, mint, PARAMS.growthWindowSlots);
           if (short === null || short.bps < BigInt(PARAMS.growthMinBps) || short.trades < PARAMS.minTradesInWindow) continue;
+          // v2: the climb must still be rising in the last short window —
+          // a 600-slot rise that has already rolled over is a peak, not an entry.
+          const fresh = climb(state, mint, PARAMS.growthShortWindowSlots);
+          if (fresh === null || fresh.bps < BigInt(PARAMS.growthShortMinBps)) continue;
           const long = climb(state, mint, PARAMS.growthLongWindowSlots);
           if (long !== null && long.bps < 0n) continue;
           candidates.push({ mint, growth: short.bps, breadth });
